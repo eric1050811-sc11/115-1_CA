@@ -6,7 +6,7 @@
 
 //========================================================================
 // D-cache: mc_cache with the D-cache parameters (riscvmc-CacheMsg.v)
-// write-validate, single memory channel, 1-block write buffer, no prefetch
+// write-validate, single memory channel, 1-block write buffer
 //========================================================================
 
 module riscvmc_CacheDcache (
@@ -37,9 +37,7 @@ module riscvmc_CacheDcache (
     .REPL  (`DREPL),  // replacement policy
     .WV    (`DWV),    // write validate
     .NC    (1),       // single memory channel
-    .WBUF  (`DWBUF),  // write buffer
-    .PF    (`DPF),    // prefetch
-    .PFPRI (`DPFPRI)  // prefetch priority
+    .WBUF  (`DWBUF)   // write buffer
   ) cache (
     .clk         (clk),
     .reset       (reset),

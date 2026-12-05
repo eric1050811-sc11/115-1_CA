@@ -24,9 +24,7 @@ module mc_cache #(
   parameter REPL = 0,
   parameter WV   = 1,
   parameter NC   = 1,
-  parameter WBUF = 0,   // 1 = one-block write buffer drained in the background
-  parameter PF   = 0,   // next-line prefetch buffer entries (0 = off)
-  parameter PFPRI= 1    // 1 = prefetch beats before write-buffer beats
+  parameter WBUF = 0    // 1 = one-block write buffer drained in the background
 )(
   input            clk,
   input            reset,
@@ -65,9 +63,6 @@ module mc_cache #(
                   : (REPL == 3) ? ((W > 1) ? W - 1 : 1)   // tree-LRU
                   : 1;                                    // random
   localparam ROWB = RB + W * EB;
-  localparam PFN  = (PF > 0) ? PF : 1;
-  localparam PEB  = (PFN > 1) ? $clog2(PFN) : 1;
-  localparam FULLB = {BB{1'b1}};
 
   /*
     Build the reset value of one tag row, set every bit to 0
@@ -394,61 +389,6 @@ module mc_cache #(
   wire [31:0]    p_vaddr = { e_tag( p_ent ), index, {OFFB{1'b0}} }; // old block's address
 
   //----------------------------------------------------------------------
-  // Prefetch buffer: PFN blocks, data in one vc_RAM per beat column
-  // If you load block X, it fetches block X+1 into a side buffer.
-  //----------------------------------------------------------------------
-
-  reg  [PFN-1:0]    pb_v;       // is this prefetch slot in use
-  reg  [PFN*32-1:0] pb_addr;    // block address for all slots
-  reg  [PFN*BB-1:0] pb_need;    // beats not yet requested
-  reg  [PFN*BB-1:0] pb_got;     // beats arrived
-  reg  [PFN-1:0]    pb_gen;     // 1-bit version number
-  reg  [PEB-1:0]    pb_rr;      // which slot to reuse next when all in use
-
-  reg               use_pb;     // the miss gets its block from prefetch buffer
-  reg  [PEB-1:0]    use_e;      // which slot
-
-  wire [BLKB-1:0]   pb_row;     // the block read from use_e
-  reg               pb_we;
-  reg  [BIB-1:0]    pb_wbeat;   // which beat
-  reg  [PEB-1:0]    pb_wrow;    // which slot
-  reg  [127:0]      pb_wdata;   // data to write
-
-  genvar gb;
-  generate
-    for ( gb = 0; gb < BB; gb = gb + 1 ) begin : g_pb
-      vc_RAM_rst_1w1r_pf #(128, PFN, PEB, 0)
-      pb_ram
-      (
-        .clk(clk),
-        .reset_p(reset),
-        .raddr(use_e),
-        .rdata(pb_row[gb*128 +: 128]),
-        .wen_p(pb_we && pb_wbeat == gb),
-        .waddr_p(pb_wrow),
-        .wdata_p(pb_wdata)
-      );
-    end
-  endgenerate
-
-  reg [PFN-1:0] pb_match;     // demand block present in the buffer
-  reg [PEB-1:0] pb_me;
-  reg [PFN-1:0] pb_vict;      // entries holding the dirty victim block
-
-  always @(*) begin
-    pb_match = 0;
-    pb_me = 0;
-    pb_vict = 0;
-    for ( i = PFN-1; i >= 0; i = i - 1 ) begin
-      pb_match[i] = PF > 0 && pb_v[i] && pb_addr[i*32 +: 32] == base_addr;
-      pb_vict[i]  = pb_v[i] && pb_addr[i*32 +: 32] == p_vaddr;
-      if ( pb_match[i] )
-        pb_me = i;
-    end
-  end
-  wire p_pbhit = ( pb_match != 0 ) && !p_keep && ( p_fm == FULLB );
-
-  //----------------------------------------------------------------------
   // Memory channels
   //----------------------------------------------------------------------
 
@@ -457,23 +397,10 @@ module mc_cache #(
   reg [NC-1:0]     ch_read;     // 1: read, 0: write
   reg [NC*BIB-1:0] ch_beat;     // which beat
   reg [NC*165-1:0] ch_msg;
-  reg [NC-1:0]     ch_pf;       // prefetch
-  reg [NC*PEB-1:0] ch_pe;       // prefetch
-  reg [NC-1:0]     ch_pg;       // prefetch
 
   assign mreq_val  = ch_pend;
   assign mreq_msg  = ch_msg;
-
-  // only one prefetch beat can be written per cycle
-  reg [NC-1:0] rdy_c;
-  integer ci;
-  always @(*) begin
-    rdy_c = ch_busy & ~ch_pend;
-    for ( ci = 1; ci < NC; ci = ci + 1 )
-      if ( ch_pf[ci] && ch_pf[0] && rdy_c[0] && mresp_val[0] )
-        rdy_c[ci] = 1'b0;
-  end
-  assign mresp_rdy = rdy_c;
+  assign mresp_rdy = ch_busy & ~ch_pend;  // waiting for the reply
 
   //----------------------------------------------------------------------
   // Write buffer (data kept in a 1-entry vc_RAM) (writeback buffer)
@@ -505,58 +432,31 @@ module mc_cache #(
   // Next job selection, pick a pending memory request
   // 1. save old block
   // 2. fetch new block
-  // 3. prefetch
-  // 4. write buffer writeback
+  // 3. write buffer writeback
   //----------------------------------------------------------------------
 
   reg            job_wb;    // job is a write
   reg            job_rd;    // job is a read
   reg            job_any;   // there is a job
   reg            job_bg;    // job is write buffer writeback
-  reg            job_pf;    // prefetch
   reg [BIB-1:0]  job_beat;  // which beat
   reg [1:0]      job_w0;    // first word in that beat
   reg [2:0]      job_run;   // how many words in a row
   reg [WPB-1:0]  job_clear; // which words to cross off the todo list
-  reg [PEB-1:0]  job_pe;    // prefetch
 
   reg [BIB-1:0]  crit;
-  reg            pf_ok, wbg_ok;
-  reg [PEB-1:0]  pf_e;
-  reg [BIB-1:0]  pf_b;
+  reg            wbg_ok;
 
-  integer b, k2, found, e2;
+  integer b, k2, found;
   always @(*) begin
     job_wb = 0;
     job_rd = 0;
     job_bg = 0;
-    job_pf = 0;
     job_beat = 0;
     job_w0 = 0;
     job_run = 0;
     job_clear = 0;
     found = 0;
-    job_pe = 0;
-
-    // background candidates
-    pf_ok = 0;
-    pf_e = 0;
-    pf_b = 0;
-
-    // Find a prefetch slot that still need beats
-    for ( e2 = PFN-1; e2 >= 0; e2 = e2 - 1 ) begin
-      if ( PF > 0 && pb_v[e2] && pb_need[e2*BB +: BB] != 0
-           && !( wb_active && wb_addr == pb_addr[e2*32 +: 32] ) ) begin
-        pf_ok = 1; // found a slot
-        pf_e = e2; // which slot
-      end
-    end
-
-    // Find the first beat still needed in that slot
-    for ( k2 = BB-1; k2 >= 0; k2 = k2 - 1 ) begin
-      if ( pb_need[pf_e*BB + k2] )
-        pf_b = k2;
-    end
 
     wbg_ok = ( wb_pend != 0 ); // check whether the write buffer is waiting
 
@@ -576,19 +476,11 @@ module mc_cache #(
         end
       end
     end
-    else if ( found == 0 ) begin // else, background work
-      if ( pf_ok && ( PFPRI || !wbg_ok ) ) begin // PFPRI decide which go first
-        job_pf = 1;
-        job_rd = 1;
-        job_pe = pf_e;
-        job_beat = pf_b;
-      end
-      else if ( wbg_ok ) begin
-        for ( k2 = WPB-1; k2 >= 0; k2 = k2 - 1 )
-          if ( wb_pend[k2] )
-            found = k2 + 1;
-        job_bg = 1;
-      end
+    else if ( found == 0 && wbg_ok ) begin // else, background work: empty the write buffer
+      for ( k2 = WPB-1; k2 >= 0; k2 = k2 - 1 )
+        if ( wb_pend[k2] )
+          found = k2 + 1;
+      job_bg = 1;
     end
 
     // Build the write
@@ -621,7 +513,7 @@ module mc_cache #(
   wire [3:0]   job_len   = { job_run[1:0], 2'b00 };     // run 4 -> 0 (full beat)
   wire [127:0] job_wdat  = wsrc[job_beat*128 +: 128] >> ( job_w0*32 );
   wire [31:0]  job_waddr = wbase + job_beat*16 + job_w0*4;
-  wire [31:0]  job_raddr = ( job_pf ? pb_addr[job_pe*32 +: 32] : base_addr ) + job_beat*16; // read always get the whole beat
+  wire [31:0]  job_raddr = base_addr + job_beat*16;     // read always get the whole beat
   wire [164:0] job_msg   = job_wb ? { 1'b1, job_waddr, job_len, job_wdat }
                          : { 1'b0, job_raddr, 4'd0, 128'b0 };
 
@@ -639,8 +531,7 @@ module mc_cache #(
   // engine done
   wire eng_done = ( wbm == 0 ) &&                                   // no old words left to save
                   ( fm == 0 ) &&                                    // no beats left to fetch
-                  ( ( ch_busy & ~ch_wbuf & ~ch_pf ) == 0 ) &&       // no reply for this miss is still coming
-                  ( !use_pb || pb_got[use_e*BB +: BB] == FULLB );   // if the block comes from prefetch, all its beats have arrived
+                  ( ( ch_busy & ~ch_wbuf ) == 0 );                  // no reply for this miss is still coming
 
   // Build channel signals
   always @( posedge clk ) begin
@@ -648,7 +539,6 @@ module mc_cache #(
       ch_pend <= 0;
       ch_busy <= 0;
       ch_wbuf <= 0;
-      ch_pf <= 0;
     end
     else begin
       for ( i = 0; i < NC; i = i + 1 ) begin
@@ -657,9 +547,6 @@ module mc_cache #(
           ch_busy[i] <= 1'b1;
           ch_read[i] <= job_rd;
           ch_wbuf[i] <= job_bg;
-          ch_pf[i]   <= job_pf;
-          ch_pe[i*PEB +: PEB] <= job_pe;
-          ch_pg[i]   <= pb_gen[job_pe];
           ch_beat[i*BIB +: BIB] <= job_beat;
           ch_msg[i*165 +: 165]  <= job_msg;
         end
@@ -669,27 +556,9 @@ module mc_cache #(
 
         if ( mresp_rdy[i] && mresp_val[i] ) begin
           ch_busy[i] <= 1'b0;
-          if ( ch_read[i] && !ch_pf[i] )
+          if ( ch_read[i] )
             rbuf[ ch_beat[i*BIB +: BIB]*128 +: 128 ] <= mresp_msg[i*133 +: 128];
         end
-      end
-    end
-  end
-
-  // Prefetch
-  always @(*) begin
-    pb_we = 0;
-    pb_wbeat = 0;
-    pb_wrow = 0;
-    pb_wdata = 0;
-
-    for ( ci = NC-1; ci >= 0; ci = ci - 1 ) begin
-      if ( ch_pf[ci] && mresp_rdy[ci] && mresp_val[ci]
-           && pb_v[ch_pe[ci*PEB +: PEB]] && pb_gen[ch_pe[ci*PEB +: PEB]] == ch_pg[ci] ) begin
-        pb_we    = 1'b1;
-        pb_wbeat = ch_beat[ci*BIB +: BIB];
-        pb_wrow  = ch_pe[ci*PEB +: PEB];
-        pb_wdata = mresp_msg[ci*133 +: 128];
       end
     end
   end
@@ -708,8 +577,7 @@ module mc_cache #(
   always @(*) begin
     for ( i = 0; i < WPB; i = i + 1 )
       fill_blk[i*32 +: 32] = ( keep_old && t_vm[i] ) ? t_blk[i*32 +: 32]  // keep the old word
-                           : use_pb ? pb_row[i*32 +: 32]  // grab from prefetch
-                           : rbuf[i*32 +: 32];            // grab from the beat just fetch
+                           : rbuf[i*32 +: 32];                            // grab from the beat just fetch
   end
 
   // Build the new entry and block
@@ -821,9 +689,7 @@ module mc_cache #(
         t_way     <= p_way;
         keep_old  <= p_keep;
         by_policy <= !any_match && !any_inv;
-        fm        <= p_pbhit ? {BB{1'b0}} : p_fm;
-        use_pb    <= p_pbhit;
-        use_e     <= pb_me;
+        fm        <= p_fm;
         fetch_w   <= beats2words( p_fm );
         wbm       <= wb_cap ? {WPB{1'b0}} : p_wbm;
         v_tag     <= e_tag( p_ent );
@@ -831,7 +697,7 @@ module mc_cache #(
       end
       else if ( state == MEM ) begin
         if ( job_wb && !job_bg && |give ) wbm <= wbm & ~job_clear;
-        if ( job_rd && !job_pf && |give ) fm  <= fm & ~( {{BB-1{1'b0}},1'b1} << job_beat );
+        if ( job_rd && |give ) fm  <= fm & ~( {{BB-1{1'b0}},1'b1} << job_beat );
       end
       if ( state == UPDATE ) resp_hold <= fill_word;
       if ( wb_cap ) begin
@@ -839,52 +705,6 @@ module mc_cache #(
         wb_addr <= { e_tag( p_ent ), index, {OFFB{1'b0}} };
       end
       else if ( job_bg && |give ) wb_pend <= wb_pend & ~job_clear;
-    end
-  end
-
-  // prefetch buffer bookkeeping
-  wire [31:0] pf_next  = base_addr + 16*BB;
-  reg  [PFN-1:0] pb_has_next;
-  reg  [PFN-1:0] pb_fly;          // entry has beats in flight
-  reg            pb_any_inv;
-  reg  [PEB-1:0] pb_inv_e;
-
-  always @(*) begin
-    pb_has_next = 0; pb_any_inv = 0; pb_inv_e = 0; pb_fly = 0;
-    for ( ci = 0; ci < NC; ci = ci + 1 )
-      if ( ch_busy[ci] && ch_pf[ci] ) pb_fly[ch_pe[ci*PEB +: PEB]] = 1'b1;
-    for ( i = PFN-1; i >= 0; i = i - 1 ) begin
-      pb_has_next[i] = pb_v[i] && pb_addr[i*32 +: 32] == pf_next;
-      if ( !pb_v[i] && !pb_fly[i] ) begin pb_any_inv = 1; pb_inv_e = i; end
-    end
-  end
-
-  // never reuse an entry whose old beats are still in flight
-  wire [PEB-1:0] pf_tgt = use_pb ? use_e : pb_any_inv ? pb_inv_e : pb_rr;
-  wire pf_alloc = PF > 0 && state == UPDATE && !req_type && !keep_old && ( fetch_w == {WPB{1'b1}} )
-                  && ( pb_has_next == 0 ) && !( wb_active && wb_addr == pf_next ) && !pb_fly[pf_tgt];
-
-  always @( posedge clk ) begin
-    if ( reset || PF == 0 ) begin
-      pb_v <= 0; pb_gen <= 0; pb_rr <= 0; pb_need <= 0; pb_got <= 0;
-    end
-    else begin
-      if ( job_pf && |give ) pb_need[job_pe*BB + job_beat] <= 1'b0;
-      if ( pb_we ) pb_got[pb_wrow*BB + pb_wbeat] <= 1'b1;
-      if ( state == LOOKUP && !hit && p_wbm != 0 )
-        for ( i = 0; i < PFN; i = i + 1 )
-          if ( pb_vict[i] ) begin pb_v[i] <= 1'b0; pb_gen[i] <= ~pb_gen[i]; end
-      if ( state == UPDATE ) begin
-        if ( use_pb ) begin pb_v[use_e] <= 1'b0; pb_gen[use_e] <= ~pb_gen[use_e]; end
-        if ( pf_alloc ) begin
-          pb_v[pf_tgt]   <= 1'b1;
-          pb_gen[pf_tgt] <= ~pb_gen[pf_tgt];
-          pb_addr[pf_tgt*32 +: 32] <= pf_next;
-          pb_need[pf_tgt*BB +: BB] <= {BB{1'b1}};
-          pb_got[pf_tgt*BB +: BB]  <= {BB{1'b0}};
-          if ( !use_pb && !pb_any_inv ) pb_rr <= ( pb_rr == PFN-1 ) ? 0 : pb_rr + 1;
-        end
-      end
     end
   end
 
