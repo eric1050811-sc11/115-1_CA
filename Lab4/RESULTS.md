@@ -15,8 +15,9 @@ Each cache uses only its own memory port (I$ = port 0, D$ = port 1), as the TA r
 | **+ 1-block background write buffer (final)** | **1,206,355** | **13.7x** |
 | (removed) + 1-block next-line prefetch | 1,149,749 | 14.4x |
 
-Final design (prefetch code removed) verified with the official iverilog Makefile flow on 2026-12-05,
-95/95 runs passed, with the same cycle counts as before the removal:
+Final design (prefetch code removed, write-buffer ordering fix applied) verified with the official
+iverilog Makefile flow on 2026-12-05, 95/95 runs passed, with the same cycle counts as before both
+changes:
 
 - `check-asm-riscvmc` 43/43
 - `check-asm-rand-riscvmc` 43/43
@@ -84,12 +85,14 @@ IDLE / LOOKUP / MEM / UPDATE / DONE). Settings are in `riscvmc-CacheMsg.v`.
   beats (contiguous runs, using the `len` field).
 - Critical-beat-first ordering for refills.
 - Write buffer: a dirty victim is copied (1 cycle) into a 1-block buffer and drained in the
-  background; a refill of the same block waits until the buffer's writes have completed.
+  background; a refill of the same block waits until the buffer's writes have completed. A
+  full-word store miss to that block also fetches (and so waits) instead of skipping the fetch
+  (`p_nofetch ... && !rd_block`), so a block is never in the cache and the buffer at once.
 - Turned off: the second memory channel (`DUAL 0`, not allowed by the TA).
-- Removed: the next-line prefetch buffer. It was not banned, but its slot table (address, valid,
-  needed and received beats) was in registers, which Section 3.5 likely forbids for lasting
-  tables; it also gained only ~5% on `cachestress` and made bin-search slower in an earlier
-  version.
+- Removed: the next-line prefetch buffer. The TA later confirmed prefetching is allowed if its
+  buffer counts toward the 7 KiB, but our slot table (address, valid, needed and received beats)
+  was in registers, which Section 3.5 likely forbids for lasting tables; it also gained only ~5%
+  on `cachestress` and made bin-search slower in an earlier version.
 
 Storage (data only):
 
@@ -120,15 +123,30 @@ Used storage is 5,184 B. Building the write buffer only when `WBUF` is 1 would m
 - Earlier, a unit random tester drove `mc_cache` directly against a shadow memory with random
   delays and the real write-commit timing, across 20+ parameter combinations. It caught two
   bugs the system tests missed (prefetch jobs clearing demand fetch beats, in code since
-  removed; an iverilog `@*` with no sensitivity). The tester was in a temporary folder that has since been deleted, so
-  it is not part of the submission.
+  removed; an iverilog `@*` with no sensitivity). The tester was in a temporary folder that has
+  since been deleted, so it is not part of the submission.
+- 2026-12-05, write-buffer ordering bug, found by reading the code and confirmed with a directed
+  testbench (`riscvmc_CacheDcache` + `vc_TestDualPortRandDelayMem`, fixed delay 50):
+  1. dirty block X is evicted into the write buffer, which drains it beat by beat;
+  2. a full-word store to X word 4 misses and re-allocates X without fetching (write-validate);
+  3. a few hits make X LRU, and the next miss evicts X while the buffer is still busy, so X's new
+     word 4 is written back directly, ahead of the buffer (demand jobs go first);
+  4. the buffer then writes X's old beat 1 over it, and a later load of X word 4 returns the old
+     value (`0x1004` instead of `0xBEEF`).
+  The official tests never hit this. Fixed by not skipping the fetch while the block is still in
+  the buffer (`riscvmc-CacheCore.v:372`); the directed test passes and every cycle count is
+  unchanged. The testbench was in the scratch folder, not in the repo.
 
 ## Rule questions
 
 1. ~~D$ using port 0~~: **answered, not allowed.** Removed (`DUAL 0`).
-2. **Write-buffer metadata in registers.** The buffer data is in a `vc_RAM`; its address and
-   pending-word mask (one entry) are registers. Probably fine as single-entry state, but worth
-   confirming. (The prefetch buffer's register table was removed with the prefetch code.)
+2. ~~Write-buffer storage~~: **answered on the forum.** Any buffer that temporarily stores data
+   counts toward 7 KiB, and so does a register that holds data while the processor continues
+   and can answer loads. Our buffer data is in a `vc_RAM` and counted (64 B); its address and
+   pending-word mask are registers but hold no data. The outgoing request register `ch_msg`
+   holds one 16 B beat while the buffer drains, but never answers a load, so it is not counted
+   (counting it would still be only 5,264 B). The refill register `rbuf` is only used while the
+   processor waits, which Section 3.5 allows.
 3. Course policy on AI-generated code for graded work.
 
 ## Not tried yet
@@ -136,7 +154,8 @@ Used storage is 5,184 B. Building the write buffer only when `WBUF` is 1 would m
 - Building the I$ write buffer only when it is used (see Storage).
 - A prefetch that fits the rules: 1 block with its address in a single register, stream detection
   so it only fires on sequential misses, and asking the TA whether that is allowed.
-- Early restart / hit-under-miss.
+- Early restart / hit-under-miss (allowed by the TA; a register that answers loads counts
+  toward 7 KiB).
 - Using the remaining ~1.9 KiB of budget for unknown private workloads.
 
 ## Files

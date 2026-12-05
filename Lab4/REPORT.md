@@ -50,10 +50,10 @@ Storage (data only): D 4096 + I 1024 + D write buffer 64 = **5,184 B** used. The
 
 **Part 2.** The same strategy: the 43 assembly tests and the 4 benchmarks with both simulators, plus `cachestress`, which puts 3 streams in one set and so exercises conflict misses, dirty evictions through the write buffer, and store misses without a fetch. MyCache has corner cases that Part 1 does not have, and the design handles each one:
 
-- a block with only some words valid: after a store to word 11, a load of word 3 fetches only the beats with missing words and keeps word 11;
+- a block with only some words valid: after full-word stores to words 8–11, a load of word 3 fetches only beats 0, 1 and 3 and keeps beat 2;
 - a sub-word store to a word that is not valid fetches first and then merges, while a full-word store skips the fetch;
 - a dirty block that is only partly valid writes back only its valid words, in runs that use `len`;
-- a miss on a block that is still in the write buffer waits until the buffer's writes have completed, otherwise memory would return old data;
+- a miss on a block still in the write buffer, even a full-word store miss, fetches only after the buffer's writes have completed, otherwise old data could win;
 - a miss while the write buffer is still busy writes its victim back directly, as in Part 1;
 - back-to-back store hits, and a reply held while `memresp_rdy` is low (the same store is written again, which is harmless).
 

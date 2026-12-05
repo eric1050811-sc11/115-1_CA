@@ -369,7 +369,7 @@ module mc_cache #(
   wire [EB-1:0]   p_ent     = trow[p_way*EB +: EB];                       // target entry
   wire [BLKB-1:0] vblk_live = drow[p_way*BLKB +: BLKB];                   // target block
   wire            p_keep    = any_match;                                  // block is there but the word missing
-  wire            p_nofetch = !any_match && WV && req_type && full_word;  // can skip the fetch
+  wire            p_nofetch = !any_match && WV && req_type && full_word && !rd_block;  // can skip the fetch, unless the old copy is still in the write buffer
   wire [BB-1:0]   p_fm_all  = {BB{1'b1}};                                 // fetch for all beats
   wire [WPB-1:0]  p_vm      = e_vmask( p_ent );                           // valid mask of target entry
   reg  [BB-1:0]   p_fm;                                                   // which beat to fetch
